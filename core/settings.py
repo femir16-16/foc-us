@@ -29,9 +29,8 @@ DEFAULTS = {
     "alert_channel": "visual_sound",
     "alert_persistence": "repeat",
     "camera_index": 0,
-    "consent_accepted": False,
     "consent_date": "",
-    "consent_version": 0,
+    "consent_version": 0,       # 0: no consent; the student accepted this version of the text
 }
 
 _VALID = {
@@ -40,7 +39,6 @@ _VALID = {
     "alert_channel": lambda v: v in CHANNELS,
     "alert_persistence": lambda v: v in PERSISTENCE,
     "camera_index": lambda v: v in CAMERA_CHOICES,
-    "consent_accepted": lambda v: isinstance(v, bool),
     "consent_date": lambda v: isinstance(v, str),
     "consent_version": lambda v: isinstance(v, int),
 }
@@ -58,6 +56,9 @@ def load_settings(path: Path = _PATH) -> dict:
         for key, ok in _VALID.items():
             if key in saved and ok(saved[key]):
                 settings[key] = saved[key]
+        # Files from earlier versions also stored consent_accepted (change N5)
+        if saved.get("consent_accepted", True) is not True:
+            withdraw_consent(settings)
     return settings
 
 
@@ -67,16 +68,14 @@ def save_settings(settings: dict, path: Path = _PATH):
 
 
 def record_consent(settings: dict):
-    settings["consent_accepted"] = True
     settings["consent_date"] = datetime.now().isoformat(timespec="seconds")
     settings["consent_version"] = CONSENT_VERSION
 
 
 def has_consent(settings: dict) -> bool:
-    return settings["consent_accepted"] and settings["consent_version"] == CONSENT_VERSION
+    return settings["consent_version"] == CONSENT_VERSION
 
 
 def withdraw_consent(settings: dict):
-    settings["consent_accepted"] = False
     settings["consent_date"] = ""
     settings["consent_version"] = 0

@@ -6,7 +6,7 @@ from datetime import datetime, timedelta
 from tkinter import filedialog, ttk
 from typing import Callable, Optional
 
-from core.session import SessionTracker
+from core.session import SessionTracker, session_label
 from ui.theme import C, header, button, fmt_duration
 
 TREND_W, TREND_H = 836, 170
@@ -37,7 +37,7 @@ class DashboardWindow:
                  ).pack(fill=tk.X, padx=12, pady=(10, 0))
 
         # Could: weekly progress trend
-        tk.Label(self.win, text="SESSION SCORES, LAST 7 DAYS", font=("Helvetica", 8, "bold"),
+        tk.Label(self.win, text="SESSION SCORES, LAST 7 DAYS", font=("Helvetica", 9, "bold"),
                  fg=C["muted"], bg=C["bg"]).pack(anchor=tk.W, padx=14, pady=(10, 0))
         self.trend = tk.Canvas(self.win, width=TREND_W, height=TREND_H, bg=C["card"],
                                highlightthickness=0)
@@ -75,7 +75,7 @@ class DashboardWindow:
         bar.pack(fill=tk.X)
         button(bar, "Close", self.win.destroy).pack(side=tk.RIGHT)
         self.delete_btn = button(bar, "Delete selected session", self._delete_selected,
-                                 fg=C["bad"])
+                                 fg=C["bad_text"])
         self.delete_btn.pack(side=tk.LEFT)
         button(bar, "Export CSV…", self._export).pack(side=tk.LEFT, padx=8)
         self._load()
@@ -92,7 +92,7 @@ class DashboardWindow:
                 datetime.fromtimestamp(s["start_time"]).strftime("%Y-%m-%d  %H:%M"),
                 fmt_duration(dur),
                 f"{s['overall_score'] or 0:.0f}",
-                s["label"] or "—",
+                session_label(s) or "—",
                 f"{s['posture_score'] or 0:.0f}",
                 f"{s['attention_score'] or 0:.0f}",
                 fmt_duration(s["longest_focus_seconds"]) if s["longest_focus_seconds"] else "—",
@@ -117,7 +117,7 @@ class DashboardWindow:
         for v in (0, 50, 100):
             cv.create_line(x0, Y(v), x1, Y(v), fill=GRID)
             cv.create_text(x0 - 8, Y(v), text=str(v), anchor=tk.E, fill=C["muted"],
-                           font=("Helvetica", 8))
+                           font=("Helvetica", 9))
         for d in range(7):
             day = start + timedelta(days=d)
             if d:
@@ -125,7 +125,7 @@ class DashboardWindow:
                                dash=(2, 4))
             cv.create_text(X(day.timestamp() + 43200), y1 + 14, fill=C["muted"],
                            text="Today" if d == 6 else day.strftime("%a %d"),
-                           font=("Helvetica", 8))
+                           font=("Helvetica", 9))
 
         pts = sorted((s for s in sessions if t0 <= s["start_time"] < t0 + span),
                      key=lambda s: s["start_time"])
@@ -167,7 +167,7 @@ class DashboardWindow:
 
     def _disarm(self):
         self._armed_id = None
-        self.delete_btn.config(text="Delete selected session", bg=C["accent"], fg=C["bad"])
+        self.delete_btn.config(text="Delete selected session", bg=C["accent"], fg=C["bad_text"])
 
     def _delete_selected(self):
         sel = self.tree.selection()
@@ -176,7 +176,7 @@ class DashboardWindow:
             return
         if self._armed_id != sel[0]:   # two-step confirmation inside the window
             self._armed_id = sel[0]
-            self.delete_btn.config(text="Click again to delete it", bg=C["bad"], fg=C["white"])
+            self.delete_btn.config(text="Click again to delete it", bg=C["bad_btn"], fg=C["white"])
             self.note.set("The selected session and its per-second records will be removed.")
             return
         self.session.delete_session(int(sel[0]))

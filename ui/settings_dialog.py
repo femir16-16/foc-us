@@ -44,7 +44,7 @@ class SettingsWindow:
     def _card(self, title):
         card = tk.Frame(self.win, bg=C["card"], padx=14, pady=8)
         card.pack(fill=tk.X, padx=16, pady=(10, 0))
-        tk.Label(card, text=title, font=("Helvetica", 8, "bold"), fg=C["muted"],
+        tk.Label(card, text=title, font=("Helvetica", 9, "bold"), fg=C["muted"],
                  bg=C["card"]).pack(anchor=tk.W)
         return card
 
@@ -76,7 +76,7 @@ class SettingsWindow:
         ticks.pack(anchor=tk.W)
         span = (SLIDER_LEN - KNOB_LEN) / (len(DELAY_STEPS) - 1)
         for i, sec in enumerate(DELAY_STEPS):
-            tk.Label(ticks, text=_step_label(sec), font=("Helvetica", 8), fg=C["muted"],
+            tk.Label(ticks, text=_step_label(sec), font=("Helvetica", 9), fg=C["muted"],
                      bg=C["card"]).place(x=KNOB_LEN / 2 + i * span, y=0, anchor=tk.N)
 
     def _choice_row(self, title, key, options, horizontal=False):

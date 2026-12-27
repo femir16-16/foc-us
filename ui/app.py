@@ -134,7 +134,7 @@ class FocUSApp:
                  font=("Helvetica", 10), fg=C["muted"], bg=C["accent"]).pack(side=tk.LEFT)
         # FR-02: visible whenever frames are being processed
         self._cam_indicator = tk.Label(h, text="  ●  CAMERA ON  ", font=("Helvetica", 10, "bold"),
-                                       fg=C["white"], bg=C["bad"])
+                                       fg=C["white"], bg=C["bad_btn"])
 
     def _build_camera_pane(self, parent):
         left = tk.Frame(parent, bg=C["bg"])
@@ -153,7 +153,7 @@ class FocUSApp:
             self.CAM_W // 2, self.CAM_H - 63, text="", fill=C["white"],
             font=("Helvetica", 15, "bold"), state="hidden")
         self._banner_bg = self.canvas.create_rectangle(
-            0, self.CAM_H - 96, self.CAM_W, self.CAM_H - 30, fill=C["bad"], outline="",
+            0, self.CAM_H - 96, self.CAM_W, self.CAM_H - 30, fill=C["bad_btn"], outline="",
             state="hidden")
         self._banner_txt = self.canvas.create_text(
             self.CAM_W // 2, self.CAM_H - 63, text="", fill=C["white"],
@@ -166,7 +166,7 @@ class FocUSApp:
     def _card(self, parent, title, pady=(0, 8)):
         f = tk.Frame(parent, bg=C["card"], padx=12, pady=8)
         f.pack(fill=tk.X, pady=pady)
-        tk.Label(f, text=title, font=("Helvetica", 8, "bold"), fg=C["muted"],
+        tk.Label(f, text=title, font=("Helvetica", 9, "bold"), fg=C["muted"],
                  bg=C["card"]).pack(anchor=tk.W)
         return f
 
@@ -214,7 +214,7 @@ class FocUSApp:
         ac.pack_configure(fill=tk.BOTH, expand=True)
         frame = tk.Frame(ac, bg=C["card"])
         frame.pack(fill=tk.BOTH, expand=True, pady=(4, 0))
-        self._alert_lb = tk.Listbox(frame, font=("Helvetica", 8), bg=C["bg"], fg=C["text"],
+        self._alert_lb = tk.Listbox(frame, font=("Helvetica", 9), bg=C["bg"], fg=C["text"],
                                     selectbackground=C["accent"], relief=tk.FLAT,
                                     borderwidth=0, highlightthickness=0, activestyle="none")
         sb = ttk.Scrollbar(frame, orient=tk.VERTICAL, command=self._alert_lb.yview)
@@ -226,7 +226,7 @@ class FocUSApp:
         bar = tk.Frame(self.root, bg=C["accent"], height=56)
         bar.pack(fill=tk.X)
         bar.pack_propagate(False)
-        self._start_btn = button(bar, "Start Session", self._start_or_end, bg=C["good"],
+        self._start_btn = button(bar, "Start Session", self._start_or_end, bg=C["good_btn"],
                                  fg=C["white"], bold=True)
         self._start_btn.pack(side=tk.LEFT, padx=(16, 6), pady=9)
         self._pause_btn = button(bar, "Pause", self._toggle_pause, state=tk.DISABLED)
@@ -248,10 +248,10 @@ class FocUSApp:
         ov.attributes("-alpha", 0.0)
         w, h = 620, 96
         ov.geometry(f"{w}x{h}+{(ov.winfo_screenwidth() - w) // 2}+24")
-        ov.configure(bg=C["bad"])
-        self._ov_title = tk.Label(ov, font=("Helvetica", 24, "bold"), fg=C["white"], bg=C["bad"])
+        ov.configure(bg=C["bad_btn"])
+        self._ov_title = tk.Label(ov, font=("Helvetica", 24, "bold"), fg=C["white"], bg=C["bad_btn"])
         self._ov_title.pack(pady=(14, 0))
-        self._ov_sub = tk.Label(ov, font=("Helvetica", 11), fg=C["white"], bg=C["bad"])
+        self._ov_sub = tk.Label(ov, font=("Helvetica", 11), fg=C["white"], bg=C["bad_btn"])
         self._ov_sub.pack()
         ov.update_idletasks()
         ov.update()
@@ -265,7 +265,7 @@ class FocUSApp:
     def _visual_tick(self):
         if self.alarm.active:
             self._flash_on = not self._flash_on
-            color = C["bad"] if self._flash_on else ALARM_DARK
+            color = C["bad_btn"] if self._flash_on else ALARM_DARK
             title, sub = ALARM_TEXT[self.alarm.kind]
             self.canvas.config(highlightbackground=color)
             self.canvas.itemconfig(self._banner_bg, fill=color, state="normal")
@@ -342,7 +342,7 @@ class FocUSApp:
         self.canvas.itemconfig(self._calib_bg, state="normal")
         self.canvas.itemconfig(self._calib_txt, state="normal",
                                text="Calibrating: sit up straight and look at the screen")
-        self._start_btn.config(text="End Session", bg=C["bad"])
+        self._start_btn.config(text="End Session", bg=C["bad_btn"])
         self._schedule()
 
     def _finish_calibration(self):
@@ -399,7 +399,7 @@ class FocUSApp:
 
     def _show_idle(self):
         self._placeholder_text(IDLE_TEXT)
-        self._start_btn.config(text="Start Session", bg=C["good"])
+        self._start_btn.config(text="Start Session", bg=C["good_btn"])
         self._pause_btn.config(state=tk.DISABLED, text="Pause")
         self._timer_var.set("00:00:00")
         self._score_var.set("Score: —")
@@ -506,7 +506,7 @@ class FocUSApp:
             title = ALARM_TEXT[self.alarm.kind][0].capitalize()
             ts = datetime.now().strftime("%H:%M")
             self._alert_lb.insert(0, f"{ts}  {title}")
-            self.session.log_alert(self.alarm.kind, title, now)
+            self.session.log_alert(self.alarm.kind, now)
         if not was_active and self.settings["alert_channel"] == "visual_sound":
             self._sound_gen += 1
             threading.Thread(target=self._sound_loop, args=(self._sound_gen,),
@@ -566,7 +566,7 @@ class FocUSApp:
         self.notes_mode = not self.notes_mode
         self.detector.notes_mode = self.notes_mode
         self._notes_btn.config(text=f"Notes mode: {'On' if self.notes_mode else 'Off'}",
-                               fg=C["good"] if self.notes_mode else C["text"])
+                               fg=C["good_text"] if self.notes_mode else C["text"])
 
     def _show_history(self):
         DashboardWindow(self.root, self.session)

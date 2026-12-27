@@ -9,7 +9,10 @@ usage, from the foc_us folder (the webcam is on for the whole run):
     python tools/measure_nfr.py --minutes 10     # full NFR-01 run
     python tools/measure_nfr.py --minutes 30     # full NFR-02 run
     python tools/measure_nfr.py --minutes 180    # full NFR-04 run
-Shorter runs are reported as PRELIMINARY. Your real settings and session data are
+Shorter runs are reported as PRELIMINARY. A run that ends early keeps the values measured
+so far and is marked INTERRUPTED; a progress report is saved every minute. Do not take
+screenshots during a run: new files in Pictures and Videos are listed for checking.
+Your real settings and session data are
 not touched: the run uses temporary files. Results go to test_results/.
 """
 import argparse
@@ -31,6 +34,8 @@ os.chdir(ROOT)
 REQUIRED_MINUTES = {"NFR-01": 10, "NFR-02": 30, "NFR-04": 180}
 MEDIA_EXT = {".png", ".jpg", ".jpeg", ".bmp", ".gif", ".tif", ".tiff", ".webp",
              ".mp4", ".avi", ".mov", ".mkv", ".wmv"}
+STOPPED = "the application stopped"
+USER_MEDIA_DIRS = [Path.home() / "Pictures", Path.home() / "Videos"]
 SOURCE_PATTERNS = r"imwrite|VideoWriter|\.save\(|socket|requests|urllib|http\.client"
 
 
@@ -98,18 +103,21 @@ def source_hits():
     return hits
 
 
-def run_session(minutes, camera):
+def run_session(minutes, camera, on_progress=lambda data: None):
+    """Measure until the session has run for `minutes`. If it ends earlier (window closed,
+    End Session pressed, crash), the values measured so far are kept (DEF-06)."""
     import psutil
     import tkinter as tk
     tmp = Path(tempfile.mkdtemp())
     appmod = redirect_storage(tmp, consent=True)
     proc = psutil.Process()
-    watched = [ROOT, Path.home() / "Pictures", Path.home() / "Videos"]
+    watched = [ROOT, *USER_MEDIA_DIRS]
     before = snapshot(watched)
     root = tk.Tk()
     app = appmod.FocUSApp(root)
     app.settings["camera_index"] = camera
-    data = dict(frames=0, cpu=[], rss=[], conns=set(), error=None, run_start=None)
+    data = dict(frames=0, seconds=0.0, cpu=[], rss=[], conns=set(), error=None, early=None,
+                started=False, done=False, new_media=[], summary_rows=0)
     original = app.detector.process_frame
 
     def counted(frame):
@@ -118,41 +126,76 @@ def run_session(minutes, camera):
         return original(frame)
     app.detector.process_frame = counted
 
+    def note_time():
+        if app.session.is_active:
+            data["started"] = True
+            data["seconds"] = app.session.active_seconds()      # paused time is not measured
+            data["summary_rows"] = int(data["seconds"])
+
+    def new_media():
+        after = snapshot(watched)
+        return sorted(str(p) for p, m in after.items()
+                      if p.suffix.lower() in MEDIA_EXT and before.get(p) != m)
+
     def sample():
+        if data["done"]:
+            return
         if app.state == "running":
-            if data["run_start"] is None:
-                data["run_start"] = time.time()
+            if not data["cpu"] and not data["rss"]:
                 proc.cpu_percent(None)          # prime the counter
             else:
                 data["cpu"].append(proc.cpu_percent(None))
-                data["rss"].append(proc.memory_info().rss)
+            data["rss"].append(proc.memory_info().rss)
             for c in proc.net_connections(kind="inet"):
                 data["conns"].add(f"{c.laddr} -> {c.raddr} {c.status}")
         root.after(10_000, sample)
 
-    def finish():
+    def save_progress():
+        if not data["done"]:
+            note_time()
+            on_progress(data)
+            root.after(60_000, save_progress)
+
+    def finish(early=None):
+        if data["done"]:
+            return
+        note_time()
+        data["done"], data["early"] = True, early
         try:
-            data["seconds"] = time.time() - data["run_start"]
-            app._start_or_end()                 # end session
+            if app.state in ("running", "paused"):
+                app._start_or_end()             # end session
             data["summary_rows"] = app.session.data_overview()["samples"]
         except Exception as e:                  # report, don't hide, a crash
             data["error"] = repr(e)
         app.on_close()
 
+    def watch():
+        if data["done"]:
+            return
+        note_time()
+        if data["seconds"] >= minutes * 60:
+            return finish()
+        if data["started"] and app.state == "idle":
+            return finish("the session was ended in the window")
+        root.after(500, watch)
+
     def start():
         app._start_or_end()
         if app.state != "calibrating":
             data["error"] = "camera could not be opened"
+            data["done"] = True
             app.on_close()
             return
         sample()
-        root.after(int(minutes * 60_000) + 6_000, finish)   # + calibration time
+        save_progress()
+        watch()
 
+    root.protocol("WM_DELETE_WINDOW", lambda: finish("the window was closed"))
     root.after(500, start)
     root.mainloop()
-    after = snapshot(watched)
-    data["new_media"] = sorted(str(p) for p, m in after.items()
-                               if p.suffix.lower() in MEDIA_EXT and before.get(p) != m)
+    if not data["done"]:
+        data["early"] = STOPPED
+    data["new_media"] = new_media()
     return data
 
 
@@ -160,7 +203,79 @@ def verdict(ok, nfr, minutes):
     if not ok:
         return "FAIL"
     need = REQUIRED_MINUTES.get(nfr)
-    return "PASS" if need is None or minutes >= need else f"PASS (PRELIMINARY: {minutes:g} of {need} min)"
+    if need is None or minutes >= need:
+        return "PASS"
+    return f"PASS (PRELIMINARY: {minutes:.1f} of {need} min)"
+
+
+def split_media(paths):
+    """Files in the Foc&US folder, and files in the user's own media folders."""
+    own = [p for p in paths if Path(p).is_relative_to(ROOT)]
+    return own, [p for p in paths if p not in own]
+
+
+def report(d, startup, a, running=False) -> str:
+    import psutil
+    cores = psutil.cpu_count()
+    measured = d["seconds"] / 60
+    lines = [f"Foc&US non-functional requirement measurements, {datetime.now():%Y-%m-%d %H:%M}",
+             f"Reference laptop: {platform.processor()}, {psutil.cpu_count(logical=False)} cores / "
+             f"{cores} threads, {psutil.virtual_memory().total / 2**30:.1f} GB RAM, "
+             f"{platform.platform()}, Python {platform.python_version()}",
+             f"Session length: {measured:.1f} of {a.minutes:g} min (camera {a.camera}); "
+             f"temporary data only"]
+    if running:
+        lines.append("INTERRUPTED: this is the last progress report; the run did not reach its end")
+    elif d["early"]:
+        lines.append(f"INTERRUPTED after {measured:.1f} min: {d['early']}")
+    lines.append("")
+    if d["error"]:
+        lines.append(f"RUN ERROR: {d['error']}")
+    elif not d["frames"] or not d["seconds"]:
+        lines.append("No frames were measured.")
+    else:
+        fps = d["frames"] / d["seconds"]
+        cpu_core = statistics.mean(d["cpu"]) if d["cpu"] else 0.0
+        cpu_total = cpu_core / cores
+        rss = d["rss"]
+        k = max(1, len(rss) // 5)
+        growth = (statistics.mean(rss[-k:]) / statistics.mean(rss[:k]) - 1) * 100 if rss else 0
+        hits = source_hits()
+        own, other = split_media(d["new_media"])
+        stopped = d["early"] == STOPPED
+        rows = [
+            ("NFR-01", f"{fps:.1f} frames/s (threshold >= 10)", fps >= 10),
+            ("NFR-02", f"{cpu_total:.1f}% of total CPU ({cpu_core:.0f}% of one core; "
+                       f"threshold <= 50%)" if d["cpu"] else "no CPU value: the run was too short",
+             cpu_total <= 50 if d["cpu"] else "NOT MEASURED"),
+            ("NFR-03", f"ready in {max(startup):.1f} s at worst, {statistics.mean(startup):.1f} s "
+                       f"average over {len(startup)} launches (threshold <= 10 s)",
+             len(startup) == 5 and max(startup) <= 10),
+            ("NFR-04", f"{'the application stopped' if stopped else 'no crash'}; memory {rss[0] / 2**20:.0f} -> {rss[-1] / 2**20:.0f} MB "
+                       f"(highest {max(rss) / 2**20:.0f}), growth {growth:+.1f}% first vs last "
+                       f"fifth (threshold <= 20%)" if rss else "no memory value",
+             growth <= 20 and not stopped if rss else "NOT MEASURED"),
+            ("NFR-07", f"{len(own)} image/video files written in the Foc&US folder, {len(other)} new "
+                       f"in Pictures or Videos, {len(hits)} save or network calls in Foc&US code, "
+                       f"{len(d['conns'])} HTTPS connections"
+                       + (" opened by the MediaPipe library (usage metrics to Google; encrypted, "
+                          "content cannot be inspected; Google states no input images are sent)"
+                          if d["conns"] else ""),
+             "NOT CHECKED" if running else "FAIL" if own or hits else "CHECK FILES" if other
+             else "PARTIAL" if d["conns"] else True),
+        ]
+        for nfr, text, ok in rows:
+            v = ok if isinstance(ok, str) else verdict(ok, nfr, measured)
+            lines.append(f"{nfr}  {v:<36} {text}")
+        lines.append(f"\nPer-second records saved: {d['summary_rows']}")
+        for label, items in (
+                ("Connections", sorted(d["conns"])),
+                ("New media files in the Foc&US folder", own),
+                ("New media files in Pictures or Videos (other programs, such as the Windows "
+                 "screenshot tool, also write here; check each one)", other),
+                ("Source hits", hits)):
+            lines += [f"{label}:"] + [f"  {i}" for i in items] if items else []
+    return "\n".join(lines) + "\n"
 
 
 def main():
@@ -172,58 +287,20 @@ def main():
     if a.startup_probe:
         return startup_probe()
 
-    import psutil
-    cores = psutil.cpu_count()
     print("Measuring start-up time (5 launches)…", flush=True)
     startup = measure_startup()
     print(f"Running a {a.minutes:g}-minute session with the webcam…", flush=True)
-    d = run_session(a.minutes, a.camera)
-
-    lines = [f"Foc&US non-functional requirement measurements, {datetime.now():%Y-%m-%d %H:%M}",
-             f"Reference laptop: {platform.processor()}, {psutil.cpu_count(logical=False)} cores / "
-             f"{cores} threads, {psutil.virtual_memory().total / 2**30:.1f} GB RAM, "
-             f"{platform.platform()}, Python {platform.python_version()}",
-             f"Session length: {a.minutes:g} min (camera {a.camera}); temporary data only", ""]
-    if d["error"]:
-        lines.append(f"RUN ERROR: {d['error']}")
-    else:
-        fps = d["frames"] / d["seconds"]
-        cpu_core = statistics.mean(d["cpu"]) if d["cpu"] else 0.0
-        cpu_total = cpu_core / cores
-        rss = d["rss"]
-        k = max(1, len(rss) // 5)
-        growth = (statistics.mean(rss[-k:]) / statistics.mean(rss[:k]) - 1) * 100 if rss else 0
-        hits = source_hits()
-        rows = [
-            ("NFR-01", f"{fps:.1f} frames/s (threshold >= 10)", fps >= 10),
-            ("NFR-02", f"{cpu_total:.1f}% of total CPU ({cpu_core:.0f}% of one core; "
-                       f"threshold <= 50%)", cpu_total <= 50),
-            ("NFR-03", f"ready in {max(startup):.1f} s at worst, {statistics.mean(startup):.1f} s "
-                       f"average over {len(startup)} launches (threshold <= 10 s)",
-             len(startup) == 5 and max(startup) <= 10),
-            ("NFR-04", f"no crash; memory {rss[0] / 2**20:.0f} -> {rss[-1] / 2**20:.0f} MB, "
-                       f"growth {growth:+.1f}% first vs last fifth (threshold <= 20%)",
-             not d["error"] and growth <= 20),
-            ("NFR-07", f"{len(d['new_media'])} image/video files written, {len(hits)} save or "
-                       f"network calls in Foc&US code, {len(d['conns'])} HTTPS connections"
-                       + (" opened by the MediaPipe library (usage metrics to Google; encrypted, "
-                          "content cannot be inspected; Google states no input images are sent)"
-                          if d["conns"] else ""),
-             "FAIL" if d["new_media"] or hits else "PARTIAL" if d["conns"] else True),
-        ]
-        for nfr, text, ok in rows:
-            v = ok if isinstance(ok, str) else verdict(ok, nfr, a.minutes)
-            lines.append(f"{nfr}  {v:<34} {text}")
-        lines.append(f"\nPer-second records saved: {d['summary_rows']}")
-        for label, items in (("Connections", d["conns"]), ("Media files", d["new_media"]),
-                             ("Source hits", hits)):
-            lines += [f"{label}:"] + [f"  {i}" for i in items] if items else []
     out_dir = ROOT / "test_results"
     out_dir.mkdir(exist_ok=True)
     out = out_dir / f"nfr_{datetime.now():%Y%m%d_%H%M}.txt"
-    out.write_text("\n".join(lines) + "\n", encoding="utf-8")
-    print("\n".join(lines))
-    print(f"\nSaved to {out}")
+
+    def progress(data):         # kept if this process is killed before the end
+        out.write_text(report(data, startup, a, running=True), encoding="utf-8")
+
+    d = run_session(a.minutes, a.camera, progress)
+    text = report(d, startup, a)
+    out.write_text(text, encoding="utf-8")
+    print(text + f"\nSaved to {out}")
 
 
 if __name__ == "__main__":

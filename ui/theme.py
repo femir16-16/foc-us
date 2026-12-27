@@ -7,13 +7,16 @@ C = {
     "accent":    "#0f3460",
     "border":    "#1a3a6e",
     "text":      "#e8e8e8",
-    "muted":     "#8090a0",
+    "muted":     "#a3b1c0",   # at least 4.5:1 on bg, card and accent (WCAG 2.2)
     "good":      "#4caf50",
     "warn":      "#ff9800",
     "bad":       "#ef5350",
     "highlight": "#e94560",
     "white":     "#ffffff",
-    "none":      "#3a4560",
+    "good_btn":  "#2e7d32",   # behind white text: at least 4.5:1
+    "bad_btn":   "#c62828",
+    "good_text": "#66bb6a",   # green and red text on accent buttons
+    "bad_text":  "#ff8a80",
 }
 
 STATE_COLOR = {"good": C["good"], "warning": C["warn"], "bad": C["bad"]}

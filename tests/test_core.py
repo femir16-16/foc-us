@@ -15,8 +15,9 @@ from types import SimpleNamespace
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from core.alarm import AlarmController                      # noqa: E402
-from core.session import SessionTracker                      # noqa: E402
-from core.settings import DEFAULTS, load_settings, record_consent  # noqa: E402
+from core.session import SCHEMA_VERSION, SessionTracker, session_label  # noqa: E402
+from core.settings import (DEFAULTS, has_consent, load_settings, record_consent,  # noqa: E402
+                           withdraw_consent)
 
 FPS = 10
 
@@ -163,7 +164,7 @@ class SessionTests(unittest.TestCase):
         for start in (0, 100):
             self.s.start_session(now=start)
             self.feed(start, start + 5)
-            self.s.log_alert("posture", "Sit up straight", now=start + 1)
+            self.s.log_alert("posture", now=start + 1)
             self.s.end_session(now=start + 5)
         o = self.s.data_overview()
         self.assertEqual((o["sessions"], o["samples"], o["alerts"]), (2, 10, 2))
@@ -183,19 +184,7 @@ class SessionTests(unittest.TestCase):
         with open(path, encoding="utf-8") as f:
             rows = list(csv.DictReader(f))
         self.assertEqual(rows[0]["study_minutes"], "0.5")
-
-    def test_old_database_is_migrated(self):
-        old = str(Path(self.tmp.name) / "old.db")
-        with closing(sqlite3.connect(old)) as c:
-            c.execute("CREATE TABLE sessions (id INTEGER PRIMARY KEY, start_time REAL, "
-                      "end_time REAL, duration_seconds REAL, good_posture_pct REAL, "
-                      "bad_posture_pct REAL, focus_pct REAL, distraction_events INTEGER, "
-                      "posture_score REAL, attention_score REAL, overall_score REAL)")
-            c.commit()
-        SessionTracker(old)
-        with closing(sqlite3.connect(old)) as c:
-            cols = {r[1] for r in c.execute("PRAGMA table_info(sessions)")}
-        self.assertTrue({"longest_focus_seconds", "paused_seconds", "label"} <= cols)
+        self.assertEqual((rows[0]["label"], rows[0]["recovered"]), ("Good", "no"))
 
     def test_ex09_crashed_session_is_recovered_from_saved_states(self):
         self.s.start_session(now=0)
@@ -211,8 +200,28 @@ class SessionTests(unittest.TestCase):
         self.assertEqual(r["duration_seconds"], 60)          # last saved batch ends at 59 s
         self.assertEqual(r["distraction_events"], 1)
         self.assertEqual(r["longest_focus_seconds"], 35)
-        self.assertTrue(r["label"].endswith("(recovered)"))
+        self.assertEqual((r["label"], r["recovered"]), ("Fair", 1))      # 0.4 x 41.7 + 0.6 x 91.7
+        self.assertEqual(session_label(r), "Fair (recovered)")
         self.assertEqual(later.recover_incomplete(), 0)       # nothing left to recover
+
+    def test_ex09_recovered_session_does_not_end_before_its_alerts(self):
+        # DEF-01: alerts are written at once, states only every 30 s
+        self.s.start_session(now=1000)
+        self.feed(1000, 1045, posture="bad")
+        self.s.log_alert("posture", now=1040)
+        later = SessionTracker(self.db)
+        later.recover_incomplete()
+        r = later.get_past_sessions()[0]
+        self.assertEqual(r["duration_seconds"], 30)          # study time: saved states only
+        self.assertEqual(r["end_time"], 1040)
+        # an alert before the last saved state does not shorten the session
+        later.start_session(now=2000)
+        for i in range(610):
+            later.update("good", "focused", now=2000 + i / 10)
+        later.log_alert("posture", now=2010)
+        last = SessionTracker(self.db)
+        last.recover_incomplete()
+        self.assertEqual(last.get_past_sessions()[0]["end_time"], 2060)
 
     def test_ex09_empty_crashed_session_and_running_session(self):
         self.s.start_session(now=0)                          # crashed before any state was saved
@@ -220,7 +229,128 @@ class SessionTests(unittest.TestCase):
         later = SessionTracker(self.db)
         self.assertEqual(later.recover_incomplete(), 1)
         r = later.get_past_sessions()[0]
-        self.assertEqual((r["duration_seconds"], r["label"]), (0, "No data (recovered)"))
+        self.assertEqual((r["duration_seconds"], session_label(r)), (0, "No data (recovered)"))
+
+
+class SchemaTests(unittest.TestCase):
+    """Changes N1-N4 of report Section 8.3 (DEF-02, DEF-03)."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.db = str(Path(self.tmp.name) / "old.db")
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def query(self, sql, *args):
+        with closing(sqlite3.connect(self.db)) as c:
+            rows = c.execute(sql, args).fetchall()
+            c.commit()
+        return rows
+
+    def make_old_file(self, extra=""):
+        """The structure of commit 300e4a5, with a session table from an even older version."""
+        with closing(sqlite3.connect(self.db)) as c:
+            c.executescript("""
+                CREATE TABLE sessions (id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    start_time REAL NOT NULL, end_time REAL, duration_seconds REAL,
+                    good_posture_pct REAL, bad_posture_pct REAL, focus_pct REAL,
+                    distraction_events INTEGER, posture_score REAL, attention_score REAL,
+                    overall_score REAL, label TEXT);
+                CREATE TABLE samples (session_id INTEGER NOT NULL, second INTEGER NOT NULL,
+                    posture TEXT NOT NULL, gaze TEXT NOT NULL, PRIMARY KEY (session_id, second));
+                CREATE TABLE alerts (id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    session_id INTEGER NOT NULL, ts REAL NOT NULL, kind TEXT NOT NULL,
+                    message TEXT);
+                INSERT INTO sessions (id, start_time, end_time, overall_score, label) VALUES
+                    (3, 10.5, 70.5, 81.25, 'Good'), (5, 200, 260, 40, 'Needs attention (recovered)'),
+                    (8, 300, 300, 0, 'No data (recovered)'), (9, 400, 460, 55, NULL);
+                INSERT INTO samples VALUES (3, 0, 'good', 'focused'),
+                    (3, 1, 'no_detection', 'no_detection'), (5, 0, 'bad', 'away'),
+                    (77, 0, 'good', 'focused');
+                INSERT INTO alerts (id, session_id, ts, kind, message) VALUES
+                    (2, 3, 20.25, 'attention', 'Stay focused! You''ve been looking away.'),
+                    (4, 5, 210, 'posture', 'Sit up straight'), (6, 77, 1, 'posture', 'x');
+                """ + extra)
+
+    def test_old_file_is_upgraded_and_keeps_its_sessions(self):
+        self.make_old_file()
+        SessionTracker(self.db)
+        self.assertEqual(self.query("PRAGMA user_version"), [(SCHEMA_VERSION,)])
+        self.assertEqual(
+            self.query("SELECT id, start_time, end_time, overall_score, label, recovered "
+                       "FROM sessions ORDER BY id"),
+            [(3, 10.5, 70.5, 81.25, "Good", 0), (5, 200, 260, 40, "Needs attention", 1),
+             (8, 300, 300, 0, "No data", 1), (9, 400, 460, 55, None, 0)])
+        # the rows of the deleted session 77 are gone, the others are unchanged
+        self.assertEqual(self.query("SELECT * FROM samples ORDER BY session_id, second"),
+                         [(3, 0, "good", "focused"), (3, 1, "no_detection", "no_detection"),
+                          (5, 0, "bad", "away")])
+        self.assertEqual(self.query("SELECT * FROM alerts ORDER BY id"),
+                         [(2, 3, 20.25, "attention"), (4, 5, 210, "posture")])
+        self.assertNotIn(b"Stay focused!", Path(self.db).read_bytes())
+
+    def test_upgraded_and_new_files_have_the_same_tables(self):
+        def structure(path):
+            with closing(sqlite3.connect(path)) as c:
+                return {t: (sorted(r[1:] for r in c.execute(f"PRAGMA table_info({t})")),
+                            [r[2:] for r in c.execute(f"PRAGMA foreign_key_list({t})")])
+                        for t, in c.execute("SELECT name FROM sqlite_master WHERE type='table' "
+                                            "AND name NOT LIKE 'sqlite_%'")}
+        self.make_old_file()
+        new = str(Path(self.tmp.name) / "new.db")
+        for path in (self.db, new, self.db, new):       # the second start changes nothing
+            SessionTracker(path)
+        self.assertEqual(structure(self.db), structure(new))
+        self.assertEqual(set(structure(new)), {"sessions", "samples", "alerts"})
+
+    def test_failed_upgrade_leaves_the_file_unchanged(self):
+        self.make_old_file("INSERT INTO samples VALUES (9, 0, 'slouching', 'focused');")
+        dump = lambda: self.query("SELECT sql FROM sqlite_master") + self.query(
+            "SELECT * FROM sessions") + self.query("SELECT * FROM samples") + self.query(
+            "SELECT * FROM alerts") + self.query("PRAGMA user_version")
+        before = dump()
+        with self.assertRaises(sqlite3.IntegrityError):
+            SessionTracker(self.db)
+        self.assertEqual(dump(), before)
+
+    def test_def03_wrong_values_and_unknown_sessions_are_rejected(self):
+        s = SessionTracker(self.db)
+        s.start_session(now=0)
+        for sql in ("INSERT INTO samples VALUES (1, 0, 'slouching', 'focused')",
+                    "INSERT INTO samples VALUES (1, 0, 'good', 'asleep')",
+                    "INSERT INTO samples VALUES (99, 0, 'good', 'focused')",
+                    "INSERT INTO alerts (session_id, ts, kind) VALUES (1, 0, 'noise')",
+                    "INSERT INTO alerts (session_id, ts, kind) VALUES (99, 0, 'posture')",
+                    "UPDATE sessions SET recovered=2"):
+            with self.subTest(sql=sql), self.assertRaises(sqlite3.IntegrityError):
+                with s._db() as conn:
+                    conn.execute(sql)
+
+    def test_every_state_of_the_detector_can_be_stored(self):
+        from core.detector import AttentionLevel, PostureLevel
+        s = SessionTracker(self.db)
+        s.start_session(now=0)
+        for i, (p, g) in enumerate(zip(PostureLevel, AttentionLevel)):
+            s.update(p.name.lower(), g.name.lower(), now=i)
+        for kind in AlarmController.KINDS:
+            s.log_alert(kind, now=2)
+        s.end_session(now=4)
+        self.assertEqual(self.query("SELECT COUNT(*) FROM samples"), [(4,)])
+        self.assertEqual(self.query("SELECT COUNT(*) FROM alerts"), [(2,)])
+
+    def test_br06_delete_all_waits_for_the_running_session(self):
+        s = SessionTracker(self.db)
+        s.start_session(now=0)
+        for i in range(400):
+            s.update("good", "focused", now=i / 10)
+        self.assertFalse(s.delete_all())
+        for i in range(400, 900):
+            s.update("good", "focused", now=i / 10)
+        s.end_session(now=90)
+        self.assertEqual(self.query("SELECT COUNT(*) FROM samples"), [(90,)])
+        self.assertTrue(s.delete_all())
+        self.assertEqual(self.query("SELECT COUNT(*) FROM samples"), [(0,)])
 
 
 class SettingsTests(unittest.TestCase):
@@ -228,22 +358,34 @@ class SettingsTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             p = Path(d) / "settings.json"
             p.write_text(json.dumps({"posture_delay": 7, "alert_channel": "loud",
-                                     "attention_delay": 300, "consent_accepted": True}))
+                                     "attention_delay": 300, "consent_version": 2}))
             s = load_settings(p)
         self.assertEqual(s["posture_delay"], DEFAULTS["posture_delay"])
         self.assertEqual(s["alert_channel"], DEFAULTS["alert_channel"])
         self.assertEqual(s["attention_delay"], 300)
-        self.assertTrue(s["consent_accepted"])
+        self.assertTrue(has_consent(s))
+
+    def test_n5_consent_of_older_settings_files(self):
+        date = "2026-01-15T10:00:00"
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / "settings.json"
+            for accepted, version, expected in ((True, 2, True), (False, 2, False),
+                                                ("yes", 2, False), (True, 1, False)):
+                p.write_text(json.dumps({"consent_accepted": accepted, "consent_date": date,
+                                         "consent_version": version}))
+                with self.subTest(accepted=accepted, version=version):
+                    s = load_settings(p)
+                    self.assertEqual(has_consent(s), expected)
+                    self.assertNotIn("consent_accepted", s)
 
     def test_fr04_consent_recorded_with_date(self):
         s = dict(DEFAULTS)
         record_consent(s)
-        self.assertTrue(s["consent_accepted"])
+        self.assertTrue(has_consent(s))
         self.assertRegex(s["consent_date"], r"^\d{4}-\d\d-\d\dT")
 
     def test_fr04_changed_consent_text_asks_again(self):
-        from core.settings import has_consent, withdraw_consent
-        old = dict(DEFAULTS, consent_accepted=True, consent_version=1)   # older wording
+        old = dict(DEFAULTS, consent_version=1)   # older wording
         self.assertFalse(has_consent(old))
         record_consent(old)
         self.assertTrue(has_consent(old))

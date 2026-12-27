@@ -14,12 +14,61 @@ from datetime import datetime
 from pathlib import Path
 from typing import List, Optional
 
+from core.alarm import AlarmController
+
 MIN_DISTRACTION = 3.0   # seconds off screen before an episode counts (FR-06)
 RETURN_GRACE = 1.0      # seconds back on screen that end an episode
 SAMPLE_BATCH = 30       # per-second rows written to disk at a time
 
 POSTURE_WEIGHT = {"good": 1.0, "warning": 0.5, "bad": 0.0}
 GAZE_WEIGHT = {"focused": 1.0, "distracted": 0.5, "away": 0.0}
+POSTURE_STATES = (*POSTURE_WEIGHT, "no_detection")
+GAZE_STATES = (*GAZE_WEIGHT, "no_detection")
+
+# Database structure (report Section 8). Version 1 made the changes N1-N4: a recovered
+# column, no stored alert headline, declared foreign keys and CHECK constraints.
+SCHEMA_VERSION = 1          # kept in PRAGMA user_version; files made earlier have 0
+RECOVERED_MARK = " (recovered)"
+RECOVERED_COLUMN = "recovered INTEGER NOT NULL DEFAULT 0 CHECK (recovered IN (0, 1))"
+
+
+def _allowed(column: str, values) -> str:
+    return f"CHECK ({column} IN ({', '.join(repr(v) for v in values)}))"
+
+
+CREATE_SESSIONS = f"""
+    CREATE TABLE sessions (
+        id                    INTEGER PRIMARY KEY AUTOINCREMENT,
+        start_time            REAL NOT NULL,
+        end_time              REAL,
+        duration_seconds      REAL,
+        good_posture_pct      REAL,
+        bad_posture_pct       REAL,
+        focus_pct             REAL,
+        distraction_events    INTEGER,
+        posture_score         REAL,
+        attention_score       REAL,
+        overall_score         REAL,
+        longest_focus_seconds REAL,
+        paused_seconds        REAL,
+        label                 TEXT,
+        {RECOVERED_COLUMN}
+    )"""
+CREATE_SAMPLES = f"""
+    CREATE TABLE samples (
+        session_id INTEGER NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+        second     INTEGER NOT NULL,
+        posture    TEXT NOT NULL {_allowed("posture", POSTURE_STATES)},
+        gaze       TEXT NOT NULL {_allowed("gaze", GAZE_STATES)},
+        PRIMARY KEY (session_id, second)
+    )"""
+CREATE_ALERTS = f"""
+    CREATE TABLE alerts (
+        id         INTEGER PRIMARY KEY AUTOINCREMENT,
+        session_id INTEGER NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+        ts         REAL NOT NULL,
+        kind       TEXT NOT NULL {_allowed("kind", AlarmController.KINDS)}
+    )"""
 
 STORED_FIELDS = [
     "Session start and end time",
@@ -27,6 +76,7 @@ STORED_FIELDS = [
     "One posture state per second (good / warning / bad / not detected)",
     "One gaze state per second (focused / drifting / away / not detected)",
     "Distraction count, longest focus streak, scores and score label",
+    "Whether a session was recovered after a crash",
     "Alert times and alert type",
 ]
 
@@ -37,6 +87,11 @@ def score_label(score: float) -> str:
     if score >= 50:
         return "Fair"
     return "Needs attention"
+
+
+def session_label(row: dict) -> str:
+    """Label of a stored session as shown to the student."""
+    return (row["label"] or "") + (RECOVERED_MARK if row["recovered"] else "")
 
 
 @dataclass
@@ -71,7 +126,9 @@ class SessionTracker:
     # ── Database ────────────────────────────────────────────────────────────
 
     def _connect(self):
-        return sqlite3.connect(self.db_path)
+        conn = sqlite3.connect(self.db_path)
+        conn.execute("PRAGMA foreign_keys = ON")    # SQLite needs this for every connection
+        return conn
 
     @contextmanager
     def _db(self):
@@ -83,42 +140,46 @@ class SessionTracker:
             conn.close()        # an open handle would keep the file locked on Windows
 
     def _init_db(self):
+        """Create the tables, or bring a file from an earlier version to SCHEMA_VERSION.
+        Everything runs in one transaction: if a step fails, the file stays as it was."""
+        version = lambda: conn.execute("PRAGMA user_version").fetchone()[0]
+        stored = set()
         with self._db() as conn:
-            conn.execute("""
-                CREATE TABLE IF NOT EXISTS sessions (
-                    id                 INTEGER PRIMARY KEY AUTOINCREMENT,
-                    start_time         REAL NOT NULL,
-                    end_time           REAL,
-                    duration_seconds   REAL,
-                    good_posture_pct   REAL,
-                    bad_posture_pct    REAL,
-                    focus_pct          REAL,
-                    distraction_events INTEGER,
-                    posture_score      REAL,
-                    attention_score    REAL,
-                    overall_score      REAL
-                )""")
-            existing = {row[1] for row in conn.execute("PRAGMA table_info(sessions)")}
-            for column, kind in (("longest_focus_seconds", "REAL"), ("paused_seconds", "REAL"),
-                                 ("label", "TEXT")):
-                if column not in existing:
-                    conn.execute(f"ALTER TABLE sessions ADD COLUMN {column} {kind}")
-            conn.execute("""
-                CREATE TABLE IF NOT EXISTS samples (
-                    session_id INTEGER NOT NULL,
-                    second     INTEGER NOT NULL,
-                    posture    TEXT NOT NULL,
-                    gaze       TEXT NOT NULL,
-                    PRIMARY KEY (session_id, second)
-                )""")
-            conn.execute("""
-                CREATE TABLE IF NOT EXISTS alerts (
-                    id         INTEGER PRIMARY KEY AUTOINCREMENT,
-                    session_id INTEGER NOT NULL,
-                    ts         REAL NOT NULL,
-                    kind       TEXT NOT NULL,
-                    message    TEXT
-                )""")
+            if version() >= SCHEMA_VERSION:
+                return
+            conn.execute("BEGIN IMMEDIATE")
+            if version() >= SCHEMA_VERSION:     # another window upgraded it meanwhile
+                return
+            stored = {r[0] for r in conn.execute("SELECT name FROM sqlite_master "
+                                                 "WHERE type='table'")}
+            if "sessions" in stored:
+                self._upgrade_sessions(conn)
+            else:
+                conn.execute(CREATE_SESSIONS)
+            for table, create, columns in (
+                    ("samples", CREATE_SAMPLES, "session_id, second, posture, gaze"),
+                    ("alerts", CREATE_ALERTS, "id, session_id, ts, kind")):
+                if table in stored:
+                    conn.execute(f"ALTER TABLE {table} RENAME TO old_{table}")
+                conn.execute(create)
+                if table in stored:
+                    # rows whose session was already deleted are not kept (BR-06)
+                    conn.execute(f"INSERT INTO {table} ({columns}) SELECT {columns} "
+                                 f"FROM old_{table} WHERE session_id IN (SELECT id FROM sessions)")
+                    conn.execute(f"DROP TABLE old_{table}")
+            conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
+        if stored:
+            self._vacuum()      # the old copies are not left in free pages (NFR-08)
+
+    @staticmethod
+    def _upgrade_sessions(conn):
+        existing = {row[1] for row in conn.execute("PRAGMA table_info(sessions)")}
+        for column in ("longest_focus_seconds REAL", "paused_seconds REAL", "label TEXT",
+                       RECOVERED_COLUMN):
+            if column.split()[0] not in existing:
+                conn.execute(f"ALTER TABLE sessions ADD COLUMN {column}")
+        conn.execute("UPDATE sessions SET recovered=1, label=substr(label, 1, length(label) - ?) "
+                     "WHERE label LIKE '%' || ?", (len(RECOVERED_MARK), RECOVERED_MARK))
 
     # ── Lifecycle ───────────────────────────────────────────────────────────
 
@@ -211,12 +272,12 @@ class SessionTracker:
                     "VALUES (?,?,?,?)", [(self.session_id, *r) for r in rows])
         self._unsaved = 0
 
-    def log_alert(self, kind: str, message: str, now: Optional[float] = None):
+    def log_alert(self, kind: str, now: Optional[float] = None):
         if not self.is_active:
             return
         with self._db() as conn:
-            conn.execute("INSERT INTO alerts (session_id, ts, kind, message) VALUES (?,?,?,?)",
-                         (self.session_id, time.time() if now is None else now, kind, message))
+            conn.execute("INSERT INTO alerts (session_id, ts, kind) VALUES (?,?,?)",
+                         (self.session_id, time.time() if now is None else now, kind))
 
     # ── Statistics ──────────────────────────────────────────────────────────
 
@@ -305,8 +366,10 @@ class SessionTracker:
     def recover_incomplete(self) -> int:
         """Close sessions that a crash or power loss left without an end time.
         The summary is rebuilt from the states saved before the crash (at most the
-        last 30 s are lost), the duration ends at the last saved second, paused time
-        is unknown (0) and the label is marked "(recovered)". Returns the count."""
+        last 30 s are lost) and the duration ends at the last saved second. Alerts are
+        written at once, so the end time is the later of the last saved second and the
+        last alert (DR-04). Paused time is unknown (0) and the session is marked as
+        recovered. Returns the count."""
         if self.is_active:
             return 0
         with self._db() as conn:
@@ -317,17 +380,20 @@ class SessionTracker:
                                     "WHERE session_id=? ORDER BY second", (sid,)).fetchall()
                 s = self._scores(rows)
                 duration = float(rows[-1][0] + 1) if rows else 0.0
+                last_alert = conn.execute("SELECT MAX(ts) FROM alerts WHERE session_id=?",
+                                          (sid,)).fetchone()[0]
+                end = max(start + duration, last_alert or 0.0)
                 events, longest = self._episodes(rows)
                 bad = sum(1 for _, p, _ in rows if p == "bad")
                 detected = sum(1 for _, p, _ in rows if p in POSTURE_WEIGHT)
-                label = (score_label(s["overall_score"]) if rows else "No data") + " (recovered)"
+                label = score_label(s["overall_score"]) if rows else "No data"
                 conn.execute("""
                     UPDATE sessions SET end_time=?, duration_seconds=?, good_posture_pct=?,
                         bad_posture_pct=?, focus_pct=?, distraction_events=?, posture_score=?,
                         attention_score=?, overall_score=?, longest_focus_seconds=?,
-                        paused_seconds=?, label=?
+                        paused_seconds=?, label=?, recovered=1
                     WHERE id=?""", (
-                    start + duration, duration, s["good_posture_pct"],
+                    end, duration, s["good_posture_pct"],
                     100 * bad / detected if detected else 0.0, s["focus_pct"], events,
                     s["posture_score"], s["attention_score"], s["overall_score"], longest,
                     0.0, label, sid))
@@ -350,16 +416,19 @@ class SessionTracker:
 
     def delete_session(self, session_id: int):
         with self._db() as conn:
-            for table, key in (("samples", "session_id"), ("alerts", "session_id"),
-                               ("sessions", "id")):
-                conn.execute(f"DELETE FROM {table} WHERE {key}=?", (session_id,))
+            # its states and alerts go with it (ON DELETE CASCADE, BR-06)
+            conn.execute("DELETE FROM sessions WHERE id=?", (session_id,))
         self._vacuum()
 
-    def delete_all(self):
+    def delete_all(self) -> bool:
+        """Delete every stored session. Refused while a session is being recorded, because
+        its next states would belong to a deleted session. Returns whether it was done."""
+        if self.is_active:
+            return False
         with self._db() as conn:
-            for table in ("samples", "alerts", "sessions"):
-                conn.execute(f"DELETE FROM {table}")
+            conn.execute("DELETE FROM sessions")
         self._vacuum()
+        return True
 
     def _vacuum(self):
         # Rewrites the file so deleted rows are not left in free pages (NFR-08)
@@ -375,7 +444,7 @@ class SessionTracker:
             w = csv.writer(f)
             w.writerow(["date", "study_minutes", "paused_minutes", "overall_score", "label",
                         "posture_score", "attention_score", "focus_pct", "distraction_events",
-                        "longest_focus_minutes"])
+                        "longest_focus_minutes", "recovered"])
             for s in sessions:
                 w.writerow([
                     datetime.fromtimestamp(s["start_time"]).strftime("%Y-%m-%d %H:%M"),
@@ -384,5 +453,6 @@ class SessionTracker:
                     round(s["overall_score"] or 0), s["label"] or "",
                     round(s["posture_score"] or 0), round(s["attention_score"] or 0),
                     round(s["focus_pct"] or 0), s["distraction_events"] or 0,
-                    round((s["longest_focus_seconds"] or 0) / 60, 1)])
+                    round((s["longest_focus_seconds"] or 0) / 60, 1),
+                    "yes" if s["recovered"] else "no"])
         return len(sessions)

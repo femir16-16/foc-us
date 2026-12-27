@@ -8,6 +8,22 @@ from typing import Callable
 from core.session import SessionSummary, STORED_FIELDS
 from ui.theme import C, STATE_COLOR, header, button, center_on, fmt_duration
 
+# Posture timeline: (state, name, share of the bar height, legend mark). The height shows the
+# state as well as the color, so the timeline can be read without telling colors apart.
+TIMELINE_STATES = (
+    ("good", "Good", 0.35, "▃"),
+    ("warning", "Warning", 0.65, "▅"),
+    ("bad", "Bad", 1.0, "█"),
+    ("no_detection", "Not detected", 0.12, "▁"),
+)
+
+
+def state_shares(timeline) -> dict:
+    """Whole-number percentage of the session spent in each posture state."""
+    n = len(timeline)
+    return {key: round(100 * sum(1 for p in timeline if p == key) / n) if n else 0
+            for key, *_ in TIMELINE_STATES}
+
 CONSENT_TEXT = (
     "Foc&US uses your webcam during the study sessions you start, to estimate your posture "
     "and where you are looking.\n\n"
@@ -56,7 +72,7 @@ def ask_consent(parent: tk.Tk) -> bool:
         result["ok"] = ok
         win.destroy()
 
-    ok_btn = button(bar, "Agree and continue", lambda: finish(True), bg=C["good"],
+    ok_btn = button(bar, "Agree and continue", lambda: finish(True), bg=C["good_btn"],
                     fg=C["white"], bold=True, state=tk.DISABLED)
     ok_btn.pack(side=tk.RIGHT)
     button(bar, "Decline", lambda: finish(False)).pack(side=tk.RIGHT, padx=8)
@@ -106,16 +122,16 @@ class SummaryWindow:
             tk.Label(grid, text=v, font=("Helvetica", 11, "bold"), fg=C["text"], bg=C["bg"]
                      ).grid(row=r, column=1, sticky=tk.W, padx=(18, 0), pady=2)
 
-        tk.Label(body, text="POSTURE TIMELINE", font=("Helvetica", 8, "bold"),
+        tk.Label(body, text="POSTURE TIMELINE", font=("Helvetica", 9, "bold"),
                  fg=C["muted"], bg=C["bg"]).pack(anchor=tk.W)
         self._timeline(body, s.timeline, s.duration_seconds)
         legend = tk.Frame(body, bg=C["bg"])
         legend.pack(anchor=tk.W, pady=(4, 10))
-        for name, key in (("Good", "good"), ("Warning", "warning"), ("Bad", "bad"),
-                          ("Not detected", None)):
-            tk.Label(legend, text="■", fg=STATE_COLOR.get(key, C["none"]), bg=C["bg"],
+        shares = state_shares(s.timeline)
+        for key, name, _, sign in TIMELINE_STATES:
+            tk.Label(legend, text=sign, fg=STATE_COLOR.get(key, C["muted"]), bg=C["bg"],
                      font=("Helvetica", 11)).pack(side=tk.LEFT)
-            tk.Label(legend, text=name, fg=C["muted"], bg=C["bg"],
+            tk.Label(legend, text=f"{name} {shares[key]}%", fg=C["muted"], bg=C["bg"],
                      font=("Helvetica", 9)).pack(side=tk.LEFT, padx=(2, 12))
 
         tk.Label(body, text="These are indicators of posture and gaze direction, not a medical "
@@ -139,18 +155,20 @@ class SummaryWindow:
             return
         buckets = min(n, self.TIMELINE_W)   # long sessions: majority state per pixel
         width = self.TIMELINE_W / buckets
+        height = {key: share * self.TIMELINE_H for key, _, share, _ in TIMELINE_STATES}
         for b in range(buckets):
             chunk = timeline[b * n // buckets:(b + 1) * n // buckets]
             state = max(set(chunk), key=chunk.count)
             x0 = b * width
-            cv.create_rectangle(x0, 0, x0 + width + 0.5, self.TIMELINE_H, outline="",
-                                fill=STATE_COLOR.get(state, C["none"]))
+            cv.create_rectangle(x0, self.TIMELINE_H - height.get(state, 0), x0 + width + 0.5,
+                                self.TIMELINE_H, outline="",
+                                fill=STATE_COLOR.get(state, C["muted"]))
         ticks = tk.Frame(parent, bg=C["bg"], width=self.TIMELINE_W)
         ticks.pack(anchor=tk.W, fill=tk.X)
-        tk.Label(ticks, text="0:00", fg=C["muted"], bg=C["bg"], font=("Helvetica", 8)
+        tk.Label(ticks, text="0:00", fg=C["muted"], bg=C["bg"], font=("Helvetica", 9)
                  ).pack(side=tk.LEFT)
         tk.Label(ticks, text=fmt_duration(seconds), fg=C["muted"], bg=C["bg"],
-                 font=("Helvetica", 8)).pack(side=tk.RIGHT, padx=(0, 20))
+                 font=("Helvetica", 9)).pack(side=tk.RIGHT, padx=(0, 20))
 
 
 class DataWindow:
@@ -167,18 +185,18 @@ class DataWindow:
 
         body = tk.Frame(self.win, bg=C["bg"], padx=20, pady=12)
         body.pack(fill=tk.BOTH)
-        tk.Label(body, text="STORED", font=("Helvetica", 8, "bold"), fg=C["muted"],
+        tk.Label(body, text="STORED", font=("Helvetica", 9, "bold"), fg=C["muted"],
                  bg=C["bg"]).pack(anchor=tk.W)
         for f in STORED_FIELDS:
             tk.Label(body, text="•  " + f, font=("Helvetica", 10), fg=C["text"], bg=C["bg"],
                      justify=tk.LEFT, wraplength=520).pack(anchor=tk.W)
-        tk.Label(body, text="NEVER STORED", font=("Helvetica", 8, "bold"), fg=C["muted"],
+        tk.Label(body, text="NEVER STORED", font=("Helvetica", 9, "bold"), fg=C["muted"],
                  bg=C["bg"]).pack(anchor=tk.W, pady=(10, 0))
         tk.Label(body, text="•  Images, video or audio from the camera\n•  Your name or "
                             "any account details",
                  font=("Helvetica", 10), fg=C["text"], bg=C["bg"], justify=tk.LEFT
                  ).pack(anchor=tk.W)
-        tk.Label(body, text="SENT TO GOOGLE BY THE MEDIAPIPE LIBRARY", font=("Helvetica", 8, "bold"),
+        tk.Label(body, text="SENT TO GOOGLE BY THE MEDIAPIPE LIBRARY", font=("Helvetica", 9, "bold"),
                  fg=C["muted"], bg=C["bg"]).pack(anchor=tk.W, pady=(10, 0))
         tk.Label(body, text="•  Performance and usage statistics of the tracking library. "
                             "According to Google they contain no images or video. Foc&US "
@@ -204,7 +222,7 @@ class DataWindow:
         bar = tk.Frame(self.win, bg=C["accent"], padx=12, pady=8)
         bar.pack(fill=tk.X)
         button(bar, "Close", self.win.destroy).pack(side=tk.RIGHT)
-        self.delete_btn = button(bar, "Delete all data", self._delete_all, fg=C["bad"])
+        self.delete_btn = button(bar, "Delete all data", self._delete_all, fg=C["bad_text"])
         self.delete_btn.pack(side=tk.LEFT)
         button(bar, "Withdraw camera consent", self._withdraw).pack(side=tk.LEFT, padx=8)
         self._refresh()
@@ -216,15 +234,19 @@ class DataWindow:
                         f"{o['alerts']} alerts stored")
 
     def _delete_all(self):
+        if self.session.is_active:
+            self.note.set("A session is being recorded. End the session first, then delete "
+                          "your data.")
+            return
         if not self._armed:   # two-step confirmation inside the window
             self._armed = True
-            self.delete_btn.config(text="Click again to delete permanently", bg=C["bad"],
+            self.delete_btn.config(text="Click again to delete permanently", bg=C["bad_btn"],
                                    fg=C["white"])
             self.note.set("This removes every stored session and cannot be undone.")
             return
         self.session.delete_all()
         self._armed = False
-        self.delete_btn.config(text="Delete all data", bg=C["accent"], fg=C["bad"])
+        self.delete_btn.config(text="Delete all data", bg=C["accent"], fg=C["bad_text"])
         self.note.set("All stored data was deleted.")
         self._refresh()
         self.on_deleted()

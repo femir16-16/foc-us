@@ -101,6 +101,14 @@ class FaceLM:
 
 # ── Main detector ─────────────────────────────────────────────────────────────
 
+class ModelFileError(RuntimeError):
+    """A pre-trained model file is missing or cannot be loaded (D-01)."""
+
+    def __init__(self, path: Path, problem: str):
+        self.path, self.problem = path, problem
+        super().__init__(f"The model file {path.name} is {problem}.")
+
+
 class FocUSDetector:
     # Posture thresholds (normalized coordinates, 0–1)
     NECK_LEAN_GOOD = 0.17
@@ -125,8 +133,8 @@ class FocUSDetector:
     # Eye aspect ratio — below this = blink/closed
     EAR_BLINK = 0.20
 
-    def __init__(self):
-        models_dir = Path(__file__).parent.parent / "models"
+    def __init__(self, models_dir: Optional[Path] = None):
+        models_dir = Path(models_dir or Path(__file__).parent.parent / "models")
 
         pose_opts = mp_vision.PoseLandmarkerOptions(
             base_options=mp_python.BaseOptions(
@@ -137,7 +145,7 @@ class FocUSDetector:
             min_pose_presence_confidence=0.55,
             min_tracking_confidence=0.50,
         )
-        self._pose = mp_vision.PoseLandmarker.create_from_options(pose_opts)
+        self._pose = self._load(mp_vision.PoseLandmarker, pose_opts)
 
         face_opts = mp_vision.FaceLandmarkerOptions(
             base_options=mp_python.BaseOptions(
@@ -149,7 +157,11 @@ class FocUSDetector:
             min_tracking_confidence=0.50,
             output_facial_transformation_matrixes=True,
         )
-        self._face = mp_vision.FaceLandmarker.create_from_options(face_opts)
+        try:
+            self._face = self._load(mp_vision.FaceLandmarker, face_opts)
+        except ModelFileError:
+            self._pose.close()
+            raise
 
         self._du = mp_vision.drawing_utils
         self._PoseLM = mp_vision.PoseLandmark
@@ -159,6 +171,16 @@ class FocUSDetector:
         self._last_ts: int = 0   # ensures monotonically increasing timestamps
         self.notes_mode = False  # Should: looking down is not off-screen gaze
         self.clear_baseline()
+
+    @staticmethod
+    def _load(landmarker, options):
+        path = Path(options.base_options.model_asset_path)
+        if not path.is_file():
+            raise ModelFileError(path, "missing")
+        try:
+            return landmarker.create_from_options(options)
+        except (OSError, RuntimeError, ValueError) as e:
+            raise ModelFileError(path, "damaged") from e
 
     # ── Calibration (FR-05) ───────────────────────────────────────────────────
 
