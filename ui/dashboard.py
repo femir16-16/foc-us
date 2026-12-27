@@ -6,7 +6,7 @@ from datetime import datetime, timedelta
 from tkinter import filedialog, ttk
 from typing import Callable, Optional
 
-from core.session import SessionTracker, session_label
+from core.session import SessionTracker, has_score, session_label
 from ui.theme import C, header, button, fmt_duration
 
 TREND_W, TREND_H = 836, 170
@@ -83,25 +83,27 @@ class DashboardWindow:
     def _load(self):
         self.tree.delete(*self.tree.get_children())
         sessions = self.session.get_past_sessions(limit=500)
-        total, score_sum = 0.0, 0.0
+        total = 0.0
         for s in sessions:
             dur = s["duration_seconds"] or 0.0
             total += dur
-            score_sum += s["overall_score"] or 0.0
+            shown = lambda text: text if has_score(s) else "—"
             self.tree.insert("", tk.END, iid=str(s["id"]), values=(
                 datetime.fromtimestamp(s["start_time"]).strftime("%Y-%m-%d  %H:%M"),
                 fmt_duration(dur),
-                f"{s['overall_score'] or 0:.0f}",
+                shown(f"{s['overall_score'] or 0:.0f}"),
                 session_label(s) or "—",
-                f"{s['posture_score'] or 0:.0f}",
-                f"{s['attention_score'] or 0:.0f}",
-                fmt_duration(s["longest_focus_seconds"]) if s["longest_focus_seconds"] else "—",
-                s["distraction_events"] or 0,
+                shown(f"{s['posture_score'] or 0:.0f}"),
+                shown(f"{s['attention_score'] or 0:.0f}"),
+                shown(fmt_duration(s["longest_focus_seconds"])
+                      if s["longest_focus_seconds"] else "—"),
+                shown(s["distraction_events"] or 0),
             ))
-        n = len(sessions)
-        self.totals.set(f"Sessions: {n}     Total study time: {fmt_duration(total)}     "
-                        f"Average score: {score_sum / n if n else 0:.0f} / 100")
-        self._draw_trend(sessions)
+        scored = [s for s in sessions if has_score(s)]
+        average = sum(s["overall_score"] or 0.0 for s in scored) / len(scored) if scored else 0
+        self.totals.set(f"Sessions: {len(sessions)}     Total study time: {fmt_duration(total)}"
+                        f"     Average score: {average:.0f} / 100")
+        self._draw_trend(scored)
 
     def _draw_trend(self, sessions, now: Optional[datetime] = None):
         cv = self.trend

@@ -88,6 +88,48 @@ class WeeklyTrendTests(unittest.TestCase):
                 root.destroy()
 
 
+class NoDataScreenTests(unittest.TestCase):
+    """FR-09, FR-10: a session in which nobody was detected has no score on any screen."""
+
+    @staticmethod
+    def texts(widget):
+        found = [widget.cget("text")] if isinstance(widget, tk.Label) else []
+        for child in widget.winfo_children():
+            found += NoDataScreenTests.texts(child)
+        return found
+
+    def test_no_score_in_summary_history_and_average(self):
+        from ui.dashboard import DashboardWindow
+        from ui.dialogs import SummaryWindow
+        with tempfile.TemporaryDirectory() as d:
+            s = SessionTracker(str(Path(d) / "s.db"))
+            noon = datetime.now().replace(hour=12, minute=0, second=0, microsecond=0).timestamp()
+            summaries = []
+            for start, posture, gaze in ((noon, "good", "focused"),
+                                         (noon + 900, "no_detection", "no_detection")):
+                s.start_session(now=start)
+                s.update(posture, gaze, now=start + 1)
+                summaries.append(s.end_session(now=start + 600))
+            root = tk.Tk()
+            root.withdraw()
+            try:
+                shown = self.texts(SummaryWindow(root, summaries[0]).win)
+                self.assertIn("100", shown)
+                self.assertIn("/ 100   Good", shown)
+                shown = self.texts(SummaryWindow(root, summaries[1]).win)
+                self.assertIn("No data: no one was detected", shown)
+                self.assertFalse([t for t in shown if "/ 100" in t or t.endswith("of the time")])
+                self.assertIn("10m 00s", shown)             # the study time is still known
+                win = DashboardWindow(root, s)
+                empty = win.tree.item(win.tree.get_children()[0], "values")
+                self.assertEqual(empty[2:], ("—", "No data", "—", "—", "—", "—"))
+                self.assertIn("Sessions: 2", win.totals.get())
+                self.assertIn("Average score: 100 / 100", win.totals.get())
+                self.assertEqual(len(win._points), 1)
+            finally:
+                root.destroy()
+
+
 class ModelFileTests(unittest.TestCase):
     """D-01, DEF-04: a missing or damaged model file gives a clear message."""
 
@@ -179,6 +221,27 @@ class MeasurementReportTests(unittest.TestCase):
         self.assertEqual(v["NFR-07"], "CHECK FILES")
         self.assertIn(shot, text)
         self.assertEqual(self.report(new_media=[shot, own])[1]["NFR-07"], "FAIL")
+
+    def test_temporary_session_data_is_deleted(self):
+        from tools import measure_nfr as m
+        with tempfile.TemporaryDirectory() as d, mock.patch("tempfile.tempdir", d):
+            for end in (lambda: None, lambda: 1 / 0):       # a normal end and a failure
+                try:
+                    with m.temporary_folder() as tmp:
+                        s = SessionTracker(str(Path(tmp) / "sessions.db"))
+                        s.start_session(now=0)
+                        s.update("good", "focused", now=1)
+                        s.end_session(now=2)
+                        end()
+                except ZeroDivisionError:
+                    pass
+                self.assertEqual(list(Path(d).iterdir()), [])
+            killed, other = Path(d) / (m.TEMP_PREFIX + "x"), Path(d) / "tmp_other"
+            for folder in (killed, other):
+                folder.mkdir()
+                (folder / "sessions.db").write_text("x")
+            m.delete_leftover_folders()
+            self.assertEqual(list(Path(d).iterdir()), [other])      # never other programs' files
 
     def test_run_without_frames_does_not_fail(self):
         self.assertIn("No frames", self.report(frames=0, seconds=0.0, cpu=[], rss=[])[0])

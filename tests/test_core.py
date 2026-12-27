@@ -223,6 +223,63 @@ class SessionTests(unittest.TestCase):
         last.recover_incomplete()
         self.assertEqual(last.get_past_sessions()[0]["end_time"], 2060)
 
+    def test_ex09_recovered_session_keeps_the_live_distraction_count(self):
+        # one state per second cannot show these patterns exactly, so the live values are saved
+        self.s.start_session(now=0)
+        t = 0.0
+        for _ in range(12):
+            self.feed(t, t + 0.4)
+            self.feed(t + 0.4, t + 3.2, gaze="away")    # 2.8 s: a glance, but "away" is the
+            self.feed(t + 3.2, t + 5)                   # main state of three whole seconds
+            self.feed(t + 5, t + 9, gaze="away")        # the only event
+            self.feed(t + 9, t + 10)
+            t += 10
+        self.feed(t, t + 1)                             # completes the fourth batch of 30 s
+        live = self.s.live_stats(now=120)
+        self.assertEqual(live["distraction_events"], 12)
+        later = SessionTracker(self.db)
+        later.recover_incomplete()
+        r = later.get_past_sessions()[0]
+        self.assertEqual(r["duration_seconds"], 120)
+        self.assertEqual(r["distraction_events"], live["distraction_events"])
+        self.assertAlmostEqual(r["longest_focus_seconds"], live["longest_focus"], delta=0.2)
+
+    def test_ex09_crashed_session_of_an_earlier_version_is_estimated(self):
+        self.s.start_session(now=0)
+        self.feed(0, 10)
+        self.feed(10, 15, gaze="away")
+        self.feed(15, 31)
+        with closing(sqlite3.connect(self.db)) as c, c:     # those files had no live values
+            c.execute("UPDATE sessions SET distraction_events=NULL, longest_focus_seconds=NULL")
+        later = SessionTracker(self.db)
+        later.recover_incomplete()
+        r = later.get_past_sessions()[0]
+        self.assertEqual((r["distraction_events"], r["longest_focus_seconds"]), (1, 15))
+
+    def test_fr09_nobody_detected_gives_no_data(self):
+        self.s.start_session(now=0)
+        self.feed(0, 40, posture="no_detection", gaze="no_detection")
+        self.assertFalse(self.s.live_stats(now=40)["has_data"])
+        self.assertEqual(self.s.end_session(now=40).label, "No data")
+        self.s.start_session(now=100)                       # the same after a crash
+        self.feed(100, 140, posture="no_detection", gaze="no_detection")
+        later = SessionTracker(self.db)
+        later.recover_incomplete()
+        self.assertEqual([session_label(r) for r in later.get_past_sessions()],
+                         ["No data (recovered)", "No data"])
+        path = Path(self.tmp.name) / "out.csv"
+        later.export_csv(str(path))
+        with open(path, encoding="utf-8") as f:
+            row = list(csv.DictReader(f))[1]
+        self.assertEqual((row["study_minutes"], row["overall_score"], row["posture_score"],
+                          row["distraction_events"], row["label"]), ("0.7", "", "", "", "No data"))
+        # a bad session is still a measured one
+        later.start_session(now=200)
+        for i in range(100):
+            later.update("bad", "away", now=200 + i / 10)
+        s = later.end_session(now=210)
+        self.assertEqual((s.overall_score, s.label), (0, "Needs attention"))
+
     def test_ex09_empty_crashed_session_and_running_session(self):
         self.s.start_session(now=0)                          # crashed before any state was saved
         self.assertEqual(self.s.recover_incomplete(), 0)      # never touches a running session

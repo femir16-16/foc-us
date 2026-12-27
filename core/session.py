@@ -29,6 +29,7 @@ GAZE_STATES = (*GAZE_WEIGHT, "no_detection")
 # column, no stored alert headline, declared foreign keys and CHECK constraints.
 SCHEMA_VERSION = 1          # kept in PRAGMA user_version; files made earlier have 0
 RECOVERED_MARK = " (recovered)"
+NO_DATA = "No data"         # label of a session in which nobody was detected
 RECOVERED_COLUMN = "recovered INTEGER NOT NULL DEFAULT 0 CHECK (recovered IN (0, 1))"
 
 
@@ -92,6 +93,12 @@ def score_label(score: float) -> str:
 def session_label(row: dict) -> str:
     """Label of a stored session as shown to the student."""
     return (row["label"] or "") + (RECOVERED_MARK if row["recovered"] else "")
+
+
+def has_score(row: dict) -> bool:
+    """False for a stored session in which nobody was detected: its values of 0 are not
+    measurements, so they are shown as "—" and left out of the average and the trend."""
+    return row["label"] != NO_DATA
 
 
 @dataclass
@@ -264,12 +271,18 @@ class SessionTracker:
             self._save_samples()
 
     def _save_samples(self):
+        """Write the new states, with the distraction count and longest focus streak up to
+        the last of them: a crashed session is closed with these live values."""
         rows = self._samples[len(self._samples) - self._unsaved:]
         if rows:
             with self._db() as conn:
                 conn.executemany(
                     "INSERT OR REPLACE INTO samples (session_id, second, posture, gaze) "
                     "VALUES (?,?,?,?)", [(self.session_id, *r) for r in rows])
+                conn.execute("UPDATE sessions SET distraction_events=?, longest_focus_seconds=? "
+                             "WHERE id=?", (self.distraction_events,
+                                            self._longest_so_far(float(rows[-1][0] + 1)),
+                                            self.session_id))
         self._unsaved = 0
 
     def log_alert(self, kind: str, now: Optional[float] = None):
@@ -293,12 +306,14 @@ class SessionTracker:
         on_screen = sum(1 for _, _, g in rows if g in ("focused", "distracted"))
         p_score = 100 * sum(posture) / len(posture) if posture else 0.0
         a_score = 100 * sum(gaze) / len(gaze) if gaze else 0.0
+        overall = 0.4 * p_score + 0.6 * a_score
         return dict(
             good_posture_pct=100 * good / len(posture) if posture else 0.0,
             focus_pct=100 * on_screen / len(gaze) if gaze else 0.0,
             posture_score=p_score,
             attention_score=a_score,
-            overall_score=0.4 * p_score + 0.6 * a_score,
+            overall_score=overall,
+            label=score_label(overall) if posture or gaze else NO_DATA,
         )
 
     def live_stats(self, now: Optional[float] = None) -> dict:
@@ -306,8 +321,8 @@ class SessionTracker:
         s = self._scores(self._samples)
         return dict(duration=t, distraction_events=self.distraction_events,
                     longest_focus=self._longest_so_far(t),
-                    score=s["overall_score"], label=score_label(s["overall_score"]),
-                    has_data=bool(self._samples))
+                    score=s["overall_score"], label=s["label"],
+                    has_data=s["label"] != NO_DATA)
 
     def end_session(self, now: Optional[float] = None) -> SessionSummary:
         now = time.time() if now is None else now
@@ -320,7 +335,7 @@ class SessionTracker:
         summary = SessionSummary(
             session_id=self.session_id, start_time=self.start_time, duration_seconds=t,
             paused_seconds=self._paused_total, longest_focus_seconds=self._longest_so_far(t),
-            distraction_events=self.distraction_events, label=score_label(s["overall_score"]),
+            distraction_events=self.distraction_events,
             timeline=[p for _, p, _ in self._samples], **s)
         bad = sum(1 for _, p, _ in self._samples if p == "bad")
         detected = sum(1 for _, p, _ in self._samples if p in POSTURE_WEIGHT)
@@ -342,9 +357,10 @@ class SessionTracker:
 
     @staticmethod
     def _episodes(rows):
-        """Distraction events and longest focus streak rebuilt from saved per-second
-        states, with the live rules: MIN_DISTRACTION s away counts once, and coming
-        back on screen ends the episode."""
+        """Distraction events and longest focus streak estimated from saved per-second
+        states: MIN_DISTRACTION s away counts once, and coming back on screen ends the
+        episode. Only for files of earlier versions, which did not save the live values;
+        one state per second is too coarse to give exactly the same count."""
         events, longest, streak_start, ep_start = 0, 0.0, 0.0, None
         for sec, _, gaze in rows:
             if gaze == "away":
@@ -366,7 +382,8 @@ class SessionTracker:
     def recover_incomplete(self) -> int:
         """Close sessions that a crash or power loss left without an end time.
         The summary is rebuilt from the states saved before the crash (at most the
-        last 30 s are lost) and the duration ends at the last saved second. Alerts are
+        last 30 s are lost); the distraction count and longest focus streak are the live
+        values saved with them. The duration ends at the last saved second. Alerts are
         written at once, so the end time is the later of the last saved second and the
         last alert (DR-04). Paused time is unknown (0) and the session is marked as
         recovered. Returns the count."""
@@ -374,8 +391,9 @@ class SessionTracker:
             return 0
         with self._db() as conn:
             open_rows = conn.execute(
-                "SELECT id, start_time FROM sessions WHERE end_time IS NULL").fetchall()
-            for sid, start in open_rows:
+                "SELECT id, start_time, distraction_events, longest_focus_seconds "
+                "FROM sessions WHERE end_time IS NULL").fetchall()
+            for sid, start, events, longest in open_rows:
                 rows = conn.execute("SELECT second, posture, gaze FROM samples "
                                     "WHERE session_id=? ORDER BY second", (sid,)).fetchall()
                 s = self._scores(rows)
@@ -383,10 +401,10 @@ class SessionTracker:
                 last_alert = conn.execute("SELECT MAX(ts) FROM alerts WHERE session_id=?",
                                           (sid,)).fetchone()[0]
                 end = max(start + duration, last_alert or 0.0)
-                events, longest = self._episodes(rows)
+                if events is None:
+                    events, longest = self._episodes(rows)
                 bad = sum(1 for _, p, _ in rows if p == "bad")
                 detected = sum(1 for _, p, _ in rows if p in POSTURE_WEIGHT)
-                label = score_label(s["overall_score"]) if rows else "No data"
                 conn.execute("""
                     UPDATE sessions SET end_time=?, duration_seconds=?, good_posture_pct=?,
                         bad_posture_pct=?, focus_pct=?, distraction_events=?, posture_score=?,
@@ -396,7 +414,7 @@ class SessionTracker:
                     end, duration, s["good_posture_pct"],
                     100 * bad / detected if detected else 0.0, s["focus_pct"], events,
                     s["posture_score"], s["attention_score"], s["overall_score"], longest,
-                    0.0, label, sid))
+                    0.0, s["label"], sid))
         return len(open_rows)
 
     # ── History and user data (FR-10; CSV export is a Could feature) ────────
@@ -446,13 +464,14 @@ class SessionTracker:
                         "posture_score", "attention_score", "focus_pct", "distraction_events",
                         "longest_focus_minutes", "recovered"])
             for s in sessions:
+                values = [round(s["posture_score"] or 0), round(s["attention_score"] or 0),
+                          round(s["focus_pct"] or 0), s["distraction_events"] or 0,
+                          round((s["longest_focus_seconds"] or 0) / 60, 1)]
                 w.writerow([
                     datetime.fromtimestamp(s["start_time"]).strftime("%Y-%m-%d %H:%M"),
                     round((s["duration_seconds"] or 0) / 60, 1),
                     round((s["paused_seconds"] or 0) / 60, 1),
-                    round(s["overall_score"] or 0), s["label"] or "",
-                    round(s["posture_score"] or 0), round(s["attention_score"] or 0),
-                    round(s["focus_pct"] or 0), s["distraction_events"] or 0,
-                    round((s["longest_focus_seconds"] or 0) / 60, 1),
+                    round(s["overall_score"] or 0) if has_score(s) else "", s["label"] or "",
+                    *(values if has_score(s) else [""] * len(values)),
                     "yes" if s["recovered"] else "no"])
         return len(sessions)

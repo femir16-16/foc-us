@@ -13,12 +13,14 @@ Shorter runs are reported as PRELIMINARY. A run that ends early keeps the values
 so far and is marked INTERRUPTED; a progress report is saved every minute. Do not take
 screenshots during a run: new files in Pictures and Videos are listed for checking.
 Your real settings and session data are
-not touched: the run uses temporary files. Results go to test_results/.
+not touched: the run uses a temporary folder and deletes it at the end. If a run is killed,
+its folder is deleted at the start of the next run. Results go to test_results/.
 """
 import argparse
 import os
 import platform
 import re
+import shutil
 import statistics
 import subprocess
 import sys
@@ -35,8 +37,20 @@ REQUIRED_MINUTES = {"NFR-01": 10, "NFR-02": 30, "NFR-04": 180}
 MEDIA_EXT = {".png", ".jpg", ".jpeg", ".bmp", ".gif", ".tif", ".tiff", ".webp",
              ".mp4", ".avi", ".mov", ".mkv", ".wmv"}
 STOPPED = "the application stopped"
+TEMP_PREFIX = "foc_us_nfr_"
 USER_MEDIA_DIRS = [Path.home() / "Pictures", Path.home() / "Videos"]
 SOURCE_PATTERNS = r"imwrite|VideoWriter|\.save\(|socket|requests|urllib|http\.client"
+
+
+def temporary_folder():
+    """Folder for the settings and per-second states of one measurement, deleted after it."""
+    return tempfile.TemporaryDirectory(prefix=TEMP_PREFIX, ignore_cleanup_errors=True)
+
+
+def delete_leftover_folders():
+    """A run that was killed could not delete its own folder."""
+    for folder in Path(tempfile.gettempdir()).glob(TEMP_PREFIX + "*"):
+        shutil.rmtree(folder, ignore_errors=True)
 
 
 def redirect_storage(tmp: Path, consent: bool):
@@ -58,12 +72,13 @@ def redirect_storage(tmp: Path, consent: bool):
 def startup_probe():
     """Child process: build the main window, report ready, exit."""
     import tkinter as tk
-    appmod = redirect_storage(Path(tempfile.mkdtemp()), consent=False)
-    root = tk.Tk()
-    app = appmod.FocUSApp(root)
-    root.update()
-    print("READY", flush=True)
-    app.on_close()
+    with temporary_folder() as tmp:
+        appmod = redirect_storage(Path(tmp), consent=False)
+        root = tk.Tk()
+        app = appmod.FocUSApp(root)
+        root.update()
+        print("READY", flush=True)
+        app.on_close()
 
 
 def measure_startup(reps=5):
@@ -106,9 +121,13 @@ def source_hits():
 def run_session(minutes, camera, on_progress=lambda data: None):
     """Measure until the session has run for `minutes`. If it ends earlier (window closed,
     End Session pressed, crash), the values measured so far are kept (DEF-06)."""
+    with temporary_folder() as tmp:
+        return _run_session(Path(tmp), minutes, camera, on_progress)
+
+
+def _run_session(tmp, minutes, camera, on_progress):
     import psutil
     import tkinter as tk
-    tmp = Path(tempfile.mkdtemp())
     appmod = redirect_storage(tmp, consent=True)
     proc = psutil.Process()
     watched = [ROOT, *USER_MEDIA_DIRS]
@@ -287,6 +306,7 @@ def main():
     if a.startup_probe:
         return startup_probe()
 
+    delete_leftover_folders()
     print("Measuring start-up time (5 launches)…", flush=True)
     startup = measure_startup()
     print(f"Running a {a.minutes:g}-minute session with the webcam…", flush=True)

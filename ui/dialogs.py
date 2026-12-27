@@ -5,7 +5,7 @@ data & privacy (FR-10).
 import tkinter as tk
 from typing import Callable
 
-from core.session import SessionSummary, STORED_FIELDS
+from core.session import NO_DATA, SessionSummary, STORED_FIELDS
 from ui.theme import C, STATE_COLOR, header, button, center_on, fmt_duration
 
 # Posture timeline: (state, name, share of the bar height, legend mark). The height shows the
@@ -97,12 +97,16 @@ class SummaryWindow:
 
         body = tk.Frame(self.win, bg=C["bg"], padx=20, pady=14)
         body.pack(fill=tk.BOTH)
-        color = C["good"] if s.label == "Good" else C["warn"] if s.label == "Fair" else C["bad"]
+        measured = s.label != NO_DATA       # else no one was detected: no value is shown
+        color = C["muted"] if not measured else C["good"] if s.label == "Good" \
+            else C["warn"] if s.label == "Fair" else C["bad"]
         score_row = tk.Frame(body, bg=C["bg"])
         score_row.pack(anchor=tk.W)
-        tk.Label(score_row, text=f"{s.overall_score:.0f}", font=("Helvetica", 40, "bold"),
+        tk.Label(score_row, text=f"{s.overall_score:.0f}" if measured else "—",
+                 font=("Helvetica", 40, "bold"),
                  fg=color, bg=C["bg"]).pack(side=tk.LEFT)
-        tk.Label(score_row, text=f"/ 100   {s.label}", font=("Helvetica", 16, "bold"),
+        tk.Label(score_row, text=f"/ 100   {s.label}" if measured
+                 else f"{s.label}: no one was detected", font=("Helvetica", 16, "bold"),
                  fg=color, bg=C["bg"]).pack(side=tk.LEFT, padx=8, pady=(16, 0))
 
         rows = [
@@ -114,6 +118,8 @@ class SummaryWindow:
             ("Good posture", f"{s.good_posture_pct:.0f}% of the time"),
             ("Gaze on screen", f"{s.focus_pct:.0f}% of the time"),
         ]
+        if not measured:
+            rows = rows[:1] + [(name, "—") for name, _ in rows[1:]]
         grid = tk.Frame(body, bg=C["bg"])
         grid.pack(anchor=tk.W, pady=(8, 10))
         for r, (k, v) in enumerate(rows):
