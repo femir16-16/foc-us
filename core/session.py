@@ -18,6 +18,7 @@ from core.alarm import AlarmController
 
 MIN_DISTRACTION = 3.0   # seconds off screen before an episode counts (FR-06)
 RETURN_GRACE = 1.0      # seconds back on screen that end an episode
+MAX_ABSENCE = 3.0       # a longer time with no one in view ends the focus streak (FR-09)
 SAMPLE_BATCH = 30       # per-second rows written to disk at a time
 
 POSTURE_WEIGHT = {"good": 1.0, "warning": 0.5, "bad": 0.0}
@@ -118,6 +119,51 @@ class SessionSummary:
     timeline: List[str] = field(default_factory=list)   # posture state per second
 
 
+class FocusTracker:
+    """Distraction events (FR-06) and the longest focus streak (FR-09), from the gaze state at
+    time t in active seconds. With no one in view (gaze "no_detection", or no camera images at
+    all) for more than MAX_ABSENCE seconds the streak ends, but this is not a distraction."""
+
+    def __init__(self):
+        self.events = 0
+        self._ended = 0.0                       # longest streak that is already over
+        self._streak_start = 0.0
+        self._last_seen = 0.0                   # last time someone was in view
+        self._ep_start: Optional[float] = None  # episode with the gaze off the screen
+        self._ep_counted = False
+        self._return_since: Optional[float] = None
+
+    @property
+    def longest(self) -> float:
+        if self._ep_counted:
+            return self._ended
+        return max(self._ended, self._last_seen - self._streak_start)
+
+    def update(self, gaze: str, t: float):
+        if gaze == "no_detection":
+            return
+        if t - self._last_seen > MAX_ABSENCE:
+            self._return_since = None
+            if not self._ep_counted:            # a counted episode goes on until the gaze is back
+                self._ended, self._streak_start, self._ep_start = self.longest, t, None
+        self._last_seen = t
+        if gaze == "away":
+            self._return_since = None
+            if self._ep_start is None:
+                self._ep_start = t
+            if not self._ep_counted and t - self._ep_start >= MIN_DISTRACTION:
+                self._ended = max(self._ended, self._ep_start - self._streak_start)
+                self._ep_counted = True
+                self.events += 1
+        elif self._ep_start is not None:
+            if self._return_since is None:
+                self._return_since = t
+            if t - self._return_since >= RETURN_GRACE:
+                if self._ep_counted:
+                    self._streak_start = self._return_since
+                self._ep_start, self._ep_counted, self._return_since = None, False, None
+
+
 class SessionTracker:
     def __init__(self, db_path: Optional[str] = None):
         if db_path is None:
@@ -200,12 +246,7 @@ class SessionTracker:
         self._unsaved = 0
         self._bucket_sec: Optional[int] = None
         self._bucket_p, self._bucket_g = Counter(), Counter()
-        self.distraction_events = 0
-        self._ep_start: Optional[float] = None
-        self._ep_counted = False
-        self._return_since: Optional[float] = None
-        self._streak_start = 0.0
-        self._longest = 0.0
+        self._focus = FocusTracker()
         with self._db() as conn:
             self.session_id = conn.execute(
                 "INSERT INTO sessions (start_time) VALUES (?)", (now,)).lastrowid
@@ -240,24 +281,7 @@ class SessionTracker:
         self._bucket_sec = sec
         self._bucket_p[posture] += 1
         self._bucket_g[gaze] += 1
-        self._track_distraction(gaze, t)
-
-    def _track_distraction(self, gaze: str, t: float):
-        if gaze == "away":
-            self._return_since = None
-            if self._ep_start is None:
-                self._ep_start = t
-            if not self._ep_counted and t - self._ep_start >= MIN_DISTRACTION:
-                self._ep_counted = True
-                self.distraction_events += 1
-                self._longest = max(self._longest, self._ep_start - self._streak_start)
-        elif gaze in ("focused", "distracted") and self._ep_start is not None:
-            if self._return_since is None:
-                self._return_since = t
-            if t - self._return_since >= RETURN_GRACE:
-                if self._ep_counted:
-                    self._streak_start = self._return_since
-                self._ep_start, self._ep_counted, self._return_since = None, False, None
+        self._focus.update(gaze, t)
 
     def _flush_bucket(self):
         if self._bucket_sec is None or not self._bucket_p:
@@ -280,8 +304,7 @@ class SessionTracker:
                     "INSERT OR REPLACE INTO samples (session_id, second, posture, gaze) "
                     "VALUES (?,?,?,?)", [(self.session_id, *r) for r in rows])
                 conn.execute("UPDATE sessions SET distraction_events=?, longest_focus_seconds=? "
-                             "WHERE id=?", (self.distraction_events,
-                                            self._longest_so_far(float(rows[-1][0] + 1)),
+                             "WHERE id=?", (self._focus.events, self._focus.longest,
                                             self.session_id))
         self._unsaved = 0
 
@@ -293,11 +316,6 @@ class SessionTracker:
                          (self.session_id, time.time() if now is None else now, kind))
 
     # ── Statistics ──────────────────────────────────────────────────────────
-
-    def _longest_so_far(self, t: float) -> float:
-        if self._ep_counted:
-            return self._longest
-        return max(self._longest, t - self._streak_start)
 
     def _scores(self, rows):
         posture = [POSTURE_WEIGHT[p] for _, p, _ in rows if p in POSTURE_WEIGHT]
@@ -319,8 +337,8 @@ class SessionTracker:
     def live_stats(self, now: Optional[float] = None) -> dict:
         t = self.active_seconds(now)
         s = self._scores(self._samples)
-        return dict(duration=t, distraction_events=self.distraction_events,
-                    longest_focus=self._longest_so_far(t),
+        return dict(duration=t, distraction_events=self._focus.events,
+                    longest_focus=self._focus.longest,
                     score=s["overall_score"], label=s["label"],
                     has_data=s["label"] != NO_DATA)
 
@@ -334,8 +352,8 @@ class SessionTracker:
         s = self._scores(self._samples)
         summary = SessionSummary(
             session_id=self.session_id, start_time=self.start_time, duration_seconds=t,
-            paused_seconds=self._paused_total, longest_focus_seconds=self._longest_so_far(t),
-            distraction_events=self.distraction_events,
+            paused_seconds=self._paused_total, longest_focus_seconds=self._focus.longest,
+            distraction_events=self._focus.events,
             timeline=[p for _, p, _ in self._samples], **s)
         bad = sum(1 for _, p, _ in self._samples if p == "bad")
         detected = sum(1 for _, p, _ in self._samples if p in POSTURE_WEIGHT)
@@ -358,26 +376,13 @@ class SessionTracker:
     @staticmethod
     def _episodes(rows):
         """Distraction events and longest focus streak estimated from saved per-second
-        states: MIN_DISTRACTION s away counts once, and coming back on screen ends the
-        episode. Only for files of earlier versions, which did not save the live values;
-        one state per second is too coarse to give exactly the same count."""
-        events, longest, streak_start, ep_start = 0, 0.0, 0.0, None
+        states with the same rules. Only for files of earlier versions, which did not save
+        the live values; one state per second is too coarse to give exactly the same count."""
+        focus = FocusTracker()
         for sec, _, gaze in rows:
-            if gaze == "away":
-                if ep_start is None:
-                    ep_start = sec
-            elif gaze in ("focused", "distracted") and ep_start is not None:
-                if sec - ep_start >= MIN_DISTRACTION:
-                    events += 1
-                    longest = max(longest, ep_start - streak_start)
-                    streak_start = sec
-                ep_start = None
-        end = rows[-1][0] + 1 if rows else 0
-        if ep_start is not None and end - ep_start >= MIN_DISTRACTION:
-            events += 1
-            longest = max(longest, ep_start - streak_start)
-            streak_start = end
-        return events, float(max(longest, end - streak_start))
+            focus.update(gaze, float(sec))
+            focus.update(gaze, float(sec + 1))
+        return focus.events, focus.longest
 
     def recover_incomplete(self) -> int:
         """Close sessions that a crash or power loss left without an end time.

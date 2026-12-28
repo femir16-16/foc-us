@@ -125,6 +125,22 @@ class SessionTests(unittest.TestCase):
         self.feed(5, 10)
         self.assertEqual(self.s.end_session(now=10).distraction_events, 1)
 
+    def test_fr06_leaving_the_desk_is_not_an_event(self):
+        self.s.start_session(now=0)
+        self.feed(0, 10)
+        self.feed(10, 12, gaze="away")                      # turns away, leaves ...
+        self.feed(12, 60, "no_detection", "no_detection")
+        self.feed(60, 62, gaze="away")                      # ... and turns back to the screen
+        self.feed(62, 70)
+        self.assertEqual(self.s.live_stats(now=70)["distraction_events"], 0)
+        self.feed(70, 75, gaze="away")                      # an event before leaving counts once
+        self.feed(75, 90, "no_detection", "no_detection")
+        self.feed(90, 95, gaze="away")
+        self.feed(95, 100)
+        s = self.s.end_session(now=100)
+        self.assertEqual(s.distraction_events, 1)
+        self.assertAlmostEqual(s.longest_focus_seconds, 12, delta=0.2)
+
     def test_fr05_one_state_per_second(self):
         self.s.start_session(now=0)
         self.feed(0, 7)
@@ -159,6 +175,29 @@ class SessionTests(unittest.TestCase):
         self.assertEqual(len(s.timeline), 60)
         self.assertIn(s.label, ("Good", "Fair", "Needs attention"))
         self.assertAlmostEqual(s.good_posture_pct, 25 / 60 * 100, delta=2)
+
+    def test_fr09_absence_ends_the_focus_streak(self):
+        self.s.start_session(now=0)
+        self.feed(0, 60)
+        self.feed(60, 1260, "no_detection", "no_detection")
+        self.assertAlmostEqual(self.s.live_stats(now=1260)["longest_focus"], 60, delta=0.2)
+        self.feed(1260, 1350)
+        s = self.s.end_session(now=1350)
+        self.assertAlmostEqual(s.longest_focus_seconds, 90, delta=0.2)
+        self.assertEqual(s.distraction_events, 0)
+
+    def test_fr09_short_loss_of_detection_does_not_end_the_streak(self):
+        self.s.start_session(now=0)
+        self.feed(0, 10)
+        self.feed(10, 12.5, "no_detection", "no_detection")
+        self.feed(12.5, 20)
+        self.assertAlmostEqual(self.s.end_session(now=20).longest_focus_seconds, 20, delta=0.2)
+
+    def test_fr09_time_without_camera_images_ends_the_streak(self):
+        self.s.start_session(now=0)
+        self.feed(0, 10)
+        self.feed(600, 620)                                 # no frame for 590 s
+        self.assertAlmostEqual(self.s.end_session(now=620).longest_focus_seconds, 20, delta=0.2)
 
     def test_fr10_overview_and_deletion(self):
         for start in (0, 100):
@@ -199,7 +238,7 @@ class SessionTests(unittest.TestCase):
         r = past[0]
         self.assertEqual(r["duration_seconds"], 60)          # last saved batch ends at 59 s
         self.assertEqual(r["distraction_events"], 1)
-        self.assertEqual(r["longest_focus_seconds"], 35)
+        self.assertAlmostEqual(r["longest_focus_seconds"], 35, delta=0.2)
         self.assertEqual((r["label"], r["recovered"]), ("Fair", 1))      # 0.4 x 41.7 + 0.6 x 91.7
         self.assertEqual(session_label(r), "Fair (recovered)")
         self.assertEqual(later.recover_incomplete(), 0)       # nothing left to recover
@@ -255,6 +294,23 @@ class SessionTests(unittest.TestCase):
         later.recover_incomplete()
         r = later.get_past_sessions()[0]
         self.assertEqual((r["distraction_events"], r["longest_focus_seconds"]), (1, 15))
+
+    def test_ex09_absence_in_a_recovered_session(self):
+        self.s.start_session(now=0)
+        self.feed(0, 12)
+        self.feed(12, 25, "no_detection", "no_detection")
+        self.feed(25, 31)
+        for live_values in (True, False):                   # current and earlier versions
+            with closing(sqlite3.connect(self.db)) as c, c:
+                c.execute("UPDATE sessions SET end_time=NULL")
+                if not live_values:
+                    c.execute("UPDATE sessions SET distraction_events=NULL, "
+                              "longest_focus_seconds=NULL")
+            later = SessionTracker(self.db)
+            later.recover_incomplete()
+            r = later.get_past_sessions()[0]
+            self.assertEqual(r["distraction_events"], 0)
+            self.assertAlmostEqual(r["longest_focus_seconds"], 12, delta=0.2)
 
     def test_fr09_nobody_detected_gives_no_data(self):
         self.s.start_session(now=0)

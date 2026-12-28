@@ -20,7 +20,8 @@ assessment.
   repeated every 2 minutes or once (FR-07, FR-08)
 - One-click pause that releases the camera; paused time is not study time (FR-03)
 - End-of-session summary: score and label, study time, longest focus streak, distractions and
-  posture timeline (FR-09)
+  posture timeline (FR-09); being out of view for more than 3 seconds ends the focus streak but
+  is not a distraction
 - History with per-session deletion, a 7-day trend and CSV export; a Data & Privacy screen that
   shows what is stored and deletes everything (FR-10)
 - Note-taking mode, camera choice, lighting warnings and an alert banner above other windows
